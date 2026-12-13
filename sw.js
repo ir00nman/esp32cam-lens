@@ -1,4 +1,4 @@
-const CACHE_NAME = 'esp32-lens-v1';
+const CACHE_NAME = 'esp32-lens-v2';
 const ASSETS = [
   './',
   './index.html',
@@ -22,19 +22,19 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+// Network-first for app shell so updates deploy immediately, with offline cache fallback
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== 'GET' || url.origin !== self.location.origin) return;
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      const network = fetch(event.request).then((res) => {
+    fetch(event.request)
+      .then((res) => {
         if (res.ok) {
           const copy = res.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
         }
         return res;
-      }).catch(() => cached);
-      return cached || network;
-    })
+      })
+      .catch(() => caches.match(event.request))
   );
 });

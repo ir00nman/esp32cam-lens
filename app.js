@@ -8,6 +8,8 @@ const BLE_CHAR_DATA_UUID = 'c0de0004-7374-4b2a-9a10-e532ca000001';
 
 const CMD_CAPTURE       = 0x01;
 const CMD_CAPTURE_FLASH = 0x02;
+const CMD_ACK_FRAME     = 0x04;
+const CMD_RESEND_CHUNKS = 0x05;
 
 // ======================== Providers (ported & minimized from Chrome crawler) ========================
 const PROVIDERS = {
@@ -481,6 +483,7 @@ async function connectBle() {
 }
 
 function onBleDisconnected() {
+  clearRxTimers();
   cmdChar = metaChar = dataChar = null;
   rxFrame = null;
   setConnUI('disconnected');
@@ -492,22 +495,108 @@ function onBleDisconnected() {
   showToast('Связь с ESP32-CAM прервалась');
 }
 
+async function writeCmd(bytes) {
+  if (!cmdChar) return;
+  if (cmdChar.writeValueWithoutResponse) {
+    await cmdChar.writeValueWithoutResponse(bytes);
+  } else {
+    await cmdChar.writeValue(bytes);
+  }
+}
+
+function clearRxTimers() {
+  if (rxFrame?.stallTimer) clearTimeout(rxFrame.stallTimer);
+  if (rxFrame?.endTimer) clearTimeout(rxFrame.endTimer);
+}
+
+function armRxWatchdog() {
+  if (!rxFrame) return;
+  if (rxFrame.stallTimer) clearTimeout(rxFrame.stallTimer);
+  rxFrame.stallTimer = setTimeout(() => {
+    if (rxFrame) checkFrameOrRequestMissing(false);
+  }, 1100);
+}
+
+async function checkFrameOrRequestMissing(fromEndEvent) {
+  if (!rxFrame) return;
+  clearRxTimers();
+
+  const frame = rxFrame;
+  const missing = [];
+  for (let i = 0; i < frame.chunks; i++) {
+    if (!frame.seen.has(i)) missing.push(i);
+  }
+
+  if (missing.length === 0) {
+    rxFrame = null;
+    writeCmd(new Uint8Array([CMD_ACK_FRAME])).catch(() => {});
+
+    const elapsedSec = ((performance.now() - frame.startedAt) / 1000).toFixed(1);
+    const actualCrc = computeCrc32(frame.buf);
+    const looksJpeg = frame.buf.length > 4 && frame.buf[0] === 0xFF && frame.buf[1] === 0xD8;
+
+    if (!looksJpeg || (frame.expectedCrc !== null && actualCrc !== frame.expectedCrc)) {
+      setBusy(false);
+      hideStatus();
+      vibrate([40, 40, 40]);
+      showToast('Ошибка контрольной суммы кадра, нажмите ещё раз', 3000);
+      return;
+    }
+
+    const metaLabel = `${frame.w}×${frame.h} · ${formatKb(frame.size)} · ${elapsedSec} с`;
+    handleCapturedImage(frame.buf, metaLabel);
+    return;
+  }
+
+  // Request selective retransmission (max 8 indices = 18 bytes, fits even minimum 20-byte BLE MTU)
+  if (frame.retries < 25 && bleDevice?.gatt?.connected && cmdChar) {
+    frame.retries++;
+    const batch = missing.slice(0, 8);
+    const pct = (frame.seen.size / frame.chunks) * 100;
+    setStatus('Докачиваю пакеты по BLE', `Осталось ${missing.length} из ${frame.chunks}…`, pct);
+
+    const payload = new Uint8Array(2 + batch.length * 2);
+    payload[0] = CMD_RESEND_CHUNKS;
+    payload[1] = batch.length;
+    for (let i = 0; i < batch.length; i++) {
+      payload[2 + i * 2] = batch[i] & 0xFF;
+      payload[3 + i * 2] = (batch[i] >> 8) & 0xFF;
+    }
+
+    try {
+      await writeCmd(payload);
+      armRxWatchdog();
+      return;
+    } catch (_) {}
+  }
+
+  // Out of retries — give clean error
+  rxFrame = null;
+  writeCmd(new Uint8Array([CMD_ACK_FRAME])).catch(() => {});
+  setBusy(false);
+  hideStatus();
+  vibrate([40, 40, 40]);
+  showToast(`Потеряно ${missing.length} пакетов по BLE${fromEndEvent ? '' : ' (таймаут)'}, попробуйте ещё раз`, 3400);
+}
+
 function onMetaNotify(event) {
   const raw = new TextDecoder().decode(event.target.value);
   let msg;
   try { msg = JSON.parse(raw); } catch (_) { return; }
 
   if (msg.e === 'btn') {
-    // Hardware button on ESP32-CAM pressed!
     vibrate(20);
     stopSpeech();
     if (llmAbort) { llmAbort.abort(); llmAbort = null; }
+    clearRxTimers();
+    rxFrame = null;
     setBusy(true, 'Снимаю…');
     setStatus('Кнопка на ESP32', 'Делаю кадр…', null);
     return;
   }
 
   if (msg.e === 'start') {
+    clearRxTimers();
     rxFrame = {
       id: msg.id,
       size: msg.size,
@@ -517,37 +606,29 @@ function onMetaNotify(event) {
       h: msg.h || 0,
       buf: new Uint8Array(msg.size),
       seen: new Set(),
-      startedAt: performance.now()
+      expectedCrc: null,
+      retries: 0,
+      startedAt: performance.now(),
+      stallTimer: null,
+      endTimer: null
     };
     setBusy(true, 'Загрузка…');
     setStatus('Приём фото по BLE', `0 / ${formatKb(msg.size)}`, 0);
+    armRxWatchdog();
     return;
   }
 
   if (msg.e === 'end') {
     if (!rxFrame || rxFrame.id !== msg.id) return;
-    const frame = rxFrame;
-    rxFrame = null;
-
-    const elapsedSec = ((performance.now() - frame.startedAt) / 1000).toFixed(1);
-    const actualCrc = computeCrc32(frame.buf);
-    const missing = frame.chunks - frame.seen.size;
-    const looksJpeg = frame.buf.length > 4 && frame.buf[0] === 0xFF && frame.buf[1] === 0xD8;
-
-    if (!looksJpeg || (missing > 0 && actualCrc !== (msg.crc >>> 0))) {
-      setBusy(false);
-      hideStatus();
-      vibrate([40, 40, 40]);
-      showToast(`Кадр повреждён (потеряно ${missing} пакетов), нажмите ещё раз`, 3400);
-      return;
-    }
-
-    const metaLabel = `${frame.w}×${frame.h} · ${formatKb(frame.size)} · ${elapsedSec} с`;
-    handleCapturedImage(frame.buf, metaLabel);
+    rxFrame.expectedCrc = (msg.crc >>> 0);
+    clearRxTimers();
+    // Wait briefly so any final queued DATA notifications finish arriving
+    rxFrame.endTimer = setTimeout(() => checkFrameOrRequestMissing(true), 120);
     return;
   }
 
   if (msg.e === 'err') {
+    clearRxTimers();
     rxFrame = null;
     setBusy(false);
     hideStatus();
@@ -575,6 +656,12 @@ function onDataNotify(event) {
   const pct = (rxFrame.seen.size / rxFrame.chunks) * 100;
   const recvBytes = Math.min(rxFrame.size, rxFrame.seen.size * rxFrame.chunkSize);
   setStatus('Приём фото по BLE', `${formatKb(recvBytes)} / ${formatKb(rxFrame.size)}`, pct);
+  armRxWatchdog();
+
+  // If we already have all chunks AND expectedCrc was received, finalize immediately
+  if (rxFrame.seen.size === rxFrame.chunks && rxFrame.expectedCrc !== null) {
+    checkFrameOrRequestMissing(true);
+  }
 }
 
 async function triggerEspCapture() {
@@ -589,6 +676,7 @@ async function triggerEspCapture() {
   }
 
   if (llmAbort) { llmAbort.abort(); llmAbort = null; }
+  clearRxTimers();
   rxFrame = null;
   setBusy(true, 'Снимаю…');
   setStatus('Команда на ESP32-CAM', flashArmed ? 'Снимок со вспышкой…' : 'Делаю кадр…', null);
@@ -596,11 +684,7 @@ async function triggerEspCapture() {
 
   const cmd = new Uint8Array([flashArmed ? CMD_CAPTURE_FLASH : CMD_CAPTURE]);
   try {
-    if (cmdChar.writeValueWithoutResponse) {
-      await cmdChar.writeValueWithoutResponse(cmd);
-    } else {
-      await cmdChar.writeValue(cmd);
-    }
+    await writeCmd(cmd);
   } catch (e) {
     setBusy(false);
     hideStatus();

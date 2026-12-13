@@ -42,11 +42,11 @@ static constexpr uint8_t CMD_PING          = 0x03;
 static constexpr uint8_t CMD_ACK_FRAME     = 0x04;  // Phone confirms full frame received -> release fb
 static constexpr uint8_t CMD_RESEND_CHUNKS = 0x05;  // [0x05, count, lo0, hi0, lo1, hi1, ...]
 
-// Transfer tuning: 220B payload fits in a SINGLE NimBLE 256B mbuf + single BLE DLE packet
-static constexpr size_t   MAX_CHUNK_PAYLOAD = 220;
+// Transfer tuning: 240B payload fits in a SINGLE NimBLE 256B mbuf + single BLE DLE packet
+static constexpr size_t   MAX_CHUNK_PAYLOAD = 240;
 static constexpr uint32_t DEBOUNCE_MS       = 55;
 static constexpr uint32_t COOLDOWN_MS       = 900;
-static constexpr uint32_t FB_HOLD_TIMEOUT   = 15000;
+static constexpr uint32_t FB_HOLD_TIMEOUT   = 25000;
 
 // ======================== State ========================
 static NimBLEServer*         pServer   = nullptr;
@@ -235,14 +235,14 @@ static bool initCamera() {
   config.pixel_format = PIXFORMAT_JPEG;
 
   if (psramFound()) {
-    config.frame_size   = FRAMESIZE_XGA;    // 1024x768 sharp text at ~22-38 KB
-    config.jpeg_quality = 18;
+    config.frame_size   = FRAMESIZE_UXGA;   // 1600x1200 (native max for 2MP OV2640)
+    config.jpeg_quality = 14;               // Crisp high-res text & formulas
     config.fb_count     = 2;
     config.fb_location  = CAMERA_FB_IN_PSRAM;
     config.grab_mode    = CAMERA_GRAB_LATEST;
   } else {
     config.frame_size   = FRAMESIZE_SVGA;
-    config.jpeg_quality = 18;
+    config.jpeg_quality = 16;
     config.fb_count     = 1;
     config.fb_location  = CAMERA_FB_IN_DRAM;
     config.grab_mode    = CAMERA_GRAB_WHEN_EMPTY;
@@ -256,6 +256,10 @@ static bool initCamera() {
 
   sensor_t* s = esp_camera_sensor_get();
   if (s) {
+    // If a 3MP/5MP sensor (OV3660 / OV5640) is attached, upgrade to full 1080p (1920x1080)
+    if (psramFound() && (s->id.PID == OV3660_PID || s->id.PID == OV5640_PID)) {
+      s->set_framesize(s, FRAMESIZE_FHD);
+    }
     s->set_brightness(s, 0);
     s->set_contrast(s, 1);
     s->set_saturation(s, 0);
@@ -266,9 +270,11 @@ static bool initCamera() {
     s->set_aec2(s, 1);
     s->set_gain_ctrl(s, 1);
     s->set_lenc(s, 1);
+    Serial.printf("[CAM] Ready (PID=0x%04x, framesize=%d, PSRAM=%s)\n",
+                  s->id.PID, s->status.framesize, psramFound() ? "yes" : "no");
+  } else {
+    Serial.printf("[CAM] Ready (PSRAM=%s)\n", psramFound() ? "yes" : "no");
   }
-
-  Serial.printf("[CAM] Ready (PSRAM=%s)\n", psramFound() ? "yes" : "no");
   return true;
 }
 
@@ -347,7 +353,7 @@ static void captureAndSend(bool useFlash, bool fromButton) {
   delay(40);
 
   const uint32_t t0 = millis();
-  const uint16_t paceMs = (activeChunkSize >= 100) ? 22 : 14;
+  const uint16_t paceMs = (activeChunkSize >= 100) ? 16 : 12;
 
   for (uint16_t idx = 0; idx < activeTotalChunks; idx++) {
     if (!bleConnected || pendingCapture) {

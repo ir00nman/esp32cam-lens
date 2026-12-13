@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1f1f1f">
+  <meta name="color-scheme" content="dark">
+  <title>ESP32 Lens</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" type="image/svg+xml" href="icon.svg">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- Inline Material-style SVG icons (offline, zero latency) -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="ic-bt" viewBox="0 0 24 24">
+      <path d="M7 7l10 10-5 5V2l5 5L7 17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="ic-cam" viewBox="0 0 24 24">
+      <path d="M4 8a2.5 2.5 0 0 1 2.5-2.5h2l1.4-2h4.2l1.4 2h2A2.5 2.5 0 0 1 20 8v9.5a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 17.5V8z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+      <circle cx="12" cy="12.75" r="3.4" fill="none" stroke="currentColor" stroke-width="1.9"/>
+    </symbol>
+    <symbol id="ic-flash" viewBox="0 0 24 24">
+      <path d="M13 2L4.5 13.5H12L11 22l8.5-11.5H12L13 2z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="ic-volume" viewBox="0 0 24 24">
+      <path d="M11 5L6 9H3v6h3l5 4V5z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+      <path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="ic-stop" viewBox="0 0 24 24">
+      <rect x="6.5" y="6.5" width="11" height="11" rx="2.5" fill="currentColor"/>
+    </symbol>
+    <symbol id="ic-replay" viewBox="0 0 24 24">
+      <path d="M4 12a8 8 0 1 0 2.3-5.6L4 8.7M4 4v4.7h4.7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="ic-settings" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.9"/>
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="ic-eye" viewBox="0 0 24 24">
+      <path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+      <circle cx="12" cy="12" r="2.8" fill="none" stroke="currentColor" stroke-width="1.9"/>
+    </symbol>
+    <symbol id="ic-refresh" viewBox="0 0 24 24">
+      <path d="M20 11a8 8 0 1 0-2.3 5.6M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="ic-close" viewBox="0 0 24 24">
+      <path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="ic-image" viewBox="0 0 24 24">
+      <rect x="3.5" y="4.5" width="17" height="15" rx="3" fill="none" stroke="currentColor" stroke-width="1.9"/>
+      <circle cx="9" cy="10" r="1.5" fill="currentColor"/>
+      <path d="M4.5 17l4.8-4.8a1.2 1.2 0 0 1 1.7 0l2.6 2.6 2.1-2.1a1.2 1.2 0 0 1 1.7 0L19.5 15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="ic-copy" viewBox="0 0 24 24">
+      <rect x="9" y="9" width="11" height="11" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.9"/>
+      <path d="M5 15V6.2A2.2 2.2 0 0 1 7.2 4H15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="ic-check" viewBox="0 0 24 24">
+      <path d="M5 13l4.2 4.2L19 7.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+  </svg>
+
+  <div class="app">
+    <!-- Top App Bar -->
+    <header class="topbar">
+      <button class="conn-pill" id="btnConnect" type="button" aria-live="polite">
+        <span class="conn-dot" id="connDot"></span>
+        <span class="conn-label" id="connLabel">Подключить ESP32</span>
+      </button>
+
+      <div class="topbar-right">
+        <button class="model-pill" id="btnModelPill" type="button" title="Настройки провайдера">
+          <span id="modelPillText">Настроить API</span>
+        </button>
+        <button class="icon-btn" id="btnSettings" type="button" aria-label="Настройки">
+          <svg class="ic"><use href="#ic-settings"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Scrollable Viewport -->
+    <main class="main" id="mainScroll">
+      <!-- Non-intrusive banner when Web Bluetooth is unavailable (e.g. HTTP non-localhost) -->
+      <div class="banner warn" id="bleWarn" hidden></div>
+
+      <!-- Status & Progress Strip (visible during capture / BLE receive / LLM thinking) -->
+      <section class="status-card" id="statusCard" hidden aria-live="polite">
+        <div class="status-row">
+          <span class="spinner" id="statusSpinner"></span>
+          <div class="status-copy">
+            <div class="status-title" id="statusTitle">Снимаю кадр…</div>
+            <div class="status-sub" id="statusSub">Ожидание ESP32-CAM</div>
+          </div>
+          <span class="status-pct" id="statusPct"></span>
+        </div>
+        <div class="linear-progress" aria-hidden="true">
+          <div class="linear-bar" id="progressBar"></div>
+        </div>
+      </section>
+
+      <!-- Empty State -->
+      <section class="empty-state" id="emptyState">
+        <div class="empty-glyph">
+          <svg class="ic"><use href="#ic-cam"/></svg>
+        </div>
+        <h1 class="empty-title">Готов к снимку</h1>
+        <p class="empty-sub" id="emptyHint">Подключите ESP32-CAM по Bluetooth и нажмите кнопку на плате или внизу экрана.</p>
+      </section>
+
+      <!-- Answer Hero Card -->
+      <section class="answer-card" id="answerCard" hidden>
+        <div class="card-head">
+          <div class="card-badge" id="answerBadge">
+            <span class="eq" id="eqBars" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span id="answerLabel">Ответ</span>
+          </div>
+          <div class="card-actions">
+            <button class="chip-btn" id="btnReplay" type="button" title="Повторить озвучку">
+              <svg class="ic"><use href="#ic-replay"/></svg>
+              <span>Повторить</span>
+            </button>
+            <button class="chip-btn icon-only" id="btnCopy" type="button" aria-label="Копировать ответ" title="Копировать">
+              <svg class="ic"><use href="#ic-copy"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="answer-text" id="answerText"></div>
+      </section>
+
+      <!-- Captured Photo Card -->
+      <section class="photo-card" id="photoCard" hidden>
+        <button class="photo-wrap" id="btnZoomPhoto" type="button" aria-label="Увеличить фото">
+          <img id="photoImg" alt="Последний кадр с ESP32-CAM">
+        </button>
+        <div class="photo-meta">
+          <span id="photoMetaText">—</span>
+          <button class="text-btn" id="btnResendPhoto" type="button">Решить заново</button>
+        </div>
+      </section>
+
+      <!-- Compact History Strip -->
+      <section class="history-strip" id="historyStrip" hidden aria-label="Недавние кадры"></section>
+    </main>
+
+    <!-- Bottom Thumb Action Dock -->
+    <footer class="dock">
+      <button class="tonal-btn" id="btnFlash" type="button" aria-label="Вспышка" aria-pressed="false" title="Вспышка ESP32-CAM">
+        <svg class="ic"><use href="#ic-flash"/></svg>
+      </button>
+
+      <button class="fab-shutter" id="btnCapture" type="button">
+        <svg class="ic"><use href="#ic-cam"/></svg>
+        <span id="captureLabel">Сфоткать</span>
+      </button>
+
+      <button class="tonal-btn" id="btnAudioCtrl" type="button" aria-label="Остановить озвучку" title="Озвучка / Стоп">
+        <svg class="ic" id="audioCtrlIcon"><use href="#ic-volume"/></svg>
+      </button>
+    </footer>
+  </div>
+
+  <!-- Hidden file input for testing without ESP32-CAM -->
+  <input type="file" id="testPhotoInput" accept="image/*" capture="environment" hidden>
+
+  <!-- MD3 Bottom Sheet: Minimal Settings -->
+  <div class="scrim" id="settingsScrim" hidden></div>
+  <aside class="sheet" id="settingsSheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle" hidden>
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-header">
+      <h2 id="sheetTitle">Настройки</h2>
+      <button class="icon-btn" id="btnCloseSettings" type="button" aria-label="Закрыть">
+        <svg class="ic"><use href="#ic-close"/></svg>
+      </button>
+    </div>
+
+    <div class="sheet-body">
+      <!-- Provider Card (minimized from Chrome crawler) -->
+      <section class="s-card">
+        <div class="s-label">Провайдер</div>
+
+        <div class="field">
+          <label for="provider">Сервис</label>
+          <select class="inp" id="provider"></select>
+          <div class="hint" id="providerHint"></div>
+        </div>
+
+        <div class="field" id="baseUrlField" hidden>
+          <label for="baseUrl">Base URL</label>
+          <input class="inp" id="baseUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://host/v1">
+        </div>
+
+        <div class="field">
+          <label for="apiKey">API-ключ</label>
+          <div class="inp-row">
+            <input class="inp" id="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-…">
+            <button class="mini-btn" id="btnEye" type="button" aria-label="Показать ключ">
+              <svg class="ic"><use href="#ic-eye"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="model">Модель (с vision)</label>
+          <div class="inp-row">
+            <input class="inp" id="model" type="text" autocomplete="off" spellcheck="false" placeholder="выберите или введите ID">
+            <button class="mini-btn" id="btnRefreshModels" type="button" aria-label="Обновить список моделей">
+              <svg class="ic"><use href="#ic-refresh"/></svg>
+            </button>
+          </div>
+          <div class="model-chips" id="modelChips"></div>
+        </div>
+
+        <div class="row-actions">
+          <button class="btn filled" id="btnTestConn" type="button">Проверить</button>
+          <button class="btn tonal" id="btnTestPhoto" type="button">
+            <svg class="ic"><use href="#ic-image"/></svg>
+            <span>Тест фото</span>
+          </button>
+        </div>
+        <div class="hint" id="testResult" aria-live="polite"></div>
+      </section>
+
+      <!-- Earpiece TTS Card -->
+      <section class="s-card">
+        <div class="s-label">Наушник и озвучка</div>
+
+        <label class="switch-row" for="autoSpeak">
+          <span>Авто-озвучка ответа</span>
+          <input class="md-switch" id="autoSpeak" type="checkbox" role="switch" checked>
+        </label>
+
+        <div class="field">
+          <label>Скорость речи</label>
+          <div class="seg" id="rateSeg" role="group" aria-label="Скорость речи">
+            <button type="button" data-v="0.9">0.9×</button>
+            <button type="button" data-v="1" class="on">1.0×</button>
+            <button type="button" data-v="1.2">1.2×</button>
+            <button type="button" data-v="1.45">1.45×</button>
+          </div>
+        </div>
+
+        <button class="btn tonal full" id="btnTestAudio" type="button">
+          <svg class="ic"><use href="#ic-volume"/></svg>
+          <span>Проверить звук в наушнике</span>
+        </button>
+      </section>
+
+      <!-- Optional Collapsed System Prompt -->
+      <details class="s-details">
+        <summary>Системный промпт</summary>
+        <div class="s-details-body">
+          <textarea class="inp prompt-area" id="systemPrompt" rows="6"></textarea>
+          <button class="text-btn" id="btnResetPrompt" type="button">Сбросить по умолчанию</button>
+        </div>
+      </details>
+    </div>
+  </aside>
+
+  <!-- Fullscreen Photo Lightbox -->
+  <div class="lightbox" id="lightbox" hidden>
+    <button class="icon-btn lightbox-close" id="btnCloseLightbox" type="button" aria-label="Закрыть фото">
+      <svg class="ic"><use href="#ic-close"/></svg>
+    </button>
+    <img id="lightboxImg" alt="Увеличенный кадр">
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

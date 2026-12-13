@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <algorithm>
+#include <vector>
 #include <NimBLEDevice.h>
 #include "esp_camera.h"
 #include "soc/soc.h"
@@ -38,11 +39,14 @@
 static constexpr uint8_t CMD_CAPTURE       = 0x01;
 static constexpr uint8_t CMD_CAPTURE_FLASH = 0x02;
 static constexpr uint8_t CMD_PING          = 0x03;
+static constexpr uint8_t CMD_ACK_FRAME     = 0x04;  // Phone confirms full frame received -> release fb
+static constexpr uint8_t CMD_RESEND_CHUNKS = 0x05;  // [0x05, count, lo0, hi0, lo1, hi1, ...]
 
-// Transfer tuning
-static constexpr size_t   MAX_CHUNK_PAYLOAD = 480;   // Fits cleanly inside negotiated 512/517 MTU
+// Transfer tuning: 220B payload fits in a SINGLE NimBLE 256B mbuf + single BLE DLE packet
+static constexpr size_t   MAX_CHUNK_PAYLOAD = 220;
 static constexpr uint32_t DEBOUNCE_MS       = 55;
 static constexpr uint32_t COOLDOWN_MS       = 900;
+static constexpr uint32_t FB_HOLD_TIMEOUT   = 15000;
 
 // ======================== State ========================
 static NimBLEServer*         pServer   = nullptr;
@@ -51,14 +55,28 @@ static NimBLECharacteristic* pMetaChar = nullptr;
 static NimBLECharacteristic* pDataChar = nullptr;
 
 static volatile bool     bleConnected    = false;
+static volatile uint16_t activeConnId    = 0xFFFF;
 static volatile uint16_t negotiatedMtu   = 23;
 static volatile bool     pendingCapture  = false;
 static volatile bool     pendingFlash    = false;
 static volatile bool     pendingFromBtn  = false;
 static volatile bool     pendingPing     = false;
+static volatile bool     pendingAck      = false;
+static volatile bool     pendingResend   = false;
+
+static portMUX_TYPE      resendMux       = portMUX_INITIALIZER_UNLOCKED;
+static std::vector<uint16_t> resendList;
 
 static bool     cameraReady = false;
 static uint16_t frameSeq    = 0;
+
+// Active frame held in PSRAM for selective retransmission until phone sends CMD_ACK_FRAME
+static camera_fb_t* activeFb         = nullptr;
+static uint16_t     activeFrameId    = 0;
+static size_t       activeChunkSize  = 18;
+static uint16_t     activeTotalChunks = 0;
+static uint32_t     activeFrameCrc   = 0;
+static uint32_t     activeFbStamp    = 0;
 
 // Button debounce state
 static int      lastBtnReading   = HIGH;
@@ -87,26 +105,63 @@ static uint32_t computeCrc32(const uint8_t* data, size_t len) {
   return ~crc;
 }
 
+static void releaseActiveFb() {
+  if (activeFb) {
+    esp_camera_fb_return(activeFb);
+    activeFb = nullptr;
+    activeTotalChunks = 0;
+  }
+}
+
 static void sendMetaJson(const String& json) {
   if (!bleConnected || !pMetaChar) return;
   pMetaChar->setValue((const uint8_t*)json.c_str(), json.length());
   pMetaChar->notify(true);
 }
 
+static void sendSingleChunk(uint16_t idx, uint16_t paceMs) {
+  if (!bleConnected || !activeFb || idx >= activeTotalChunks) return;
+
+  const size_t offset = (size_t)idx * activeChunkSize;
+  const size_t chunkLen = std::min(activeChunkSize, activeFb->len - offset);
+
+  uint8_t packet[2 + MAX_CHUNK_PAYLOAD];
+  packet[0] = static_cast<uint8_t>(idx & 0xFF);
+  packet[1] = static_cast<uint8_t>((idx >> 8) & 0xFF);
+  memcpy(packet + 2, activeFb->buf + offset, chunkLen);
+
+  pDataChar->setValue(packet, 2 + chunkLen);
+  pDataChar->notify(true);
+  delay(paceMs);
+}
+
+static void sendEndMeta(uint32_t elapsedMs) {
+  if (!activeFb) return;
+  delay(140);  // Let all queued DATA notifications drain on Android before END arrives
+  String endMsg = "{\"e\":\"end\",\"id\":" + String(activeFrameId) +
+                  ",\"size\":" + String(activeFb->len) +
+                  ",\"crc\":" + String(activeFrameCrc) +
+                  ",\"ms\":" + String(elapsedMs) + "}";
+  sendMetaJson(endMsg);
+}
+
 // ======================== BLE Callbacks ========================
 class ServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* srv, ble_gap_conn_desc* desc) override {
     bleConnected = true;
+    activeConnId = desc->conn_handle;
     negotiatedMtu = srv->getPeerMTU(desc->conn_handle);
-    // Request fast connection interval (7.5ms - 15ms) for rapid JPEG streaming
+    // Request fast connection interval (7.5ms - 15ms)
     srv->updateConnParams(desc->conn_handle, 6, 12, 0, 400);
-    Serial.printf("[BLE] Connected, initial MTU=%u\n", negotiatedMtu);
+    Serial.printf("[BLE] Connected, conn=%u initial MTU=%u\n", activeConnId, negotiatedMtu);
     blinkStatus(35, 2);
   }
 
   void onDisconnect(NimBLEServer* srv) override {
     bleConnected = false;
+    activeConnId = 0xFFFF;
     negotiatedMtu = 23;
+    pendingAck = true;  // Release held frame in main loop
     Serial.println("[BLE] Disconnected, restarting advertising");
     NimBLEDevice::startAdvertising();
   }
@@ -121,7 +176,10 @@ class CmdCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* ch) override {
     std::string val = ch->getValue();
     if (val.empty()) return;
-    uint8_t cmd = static_cast<uint8_t>(val[0]);
+    const uint8_t* raw = reinterpret_cast<const uint8_t*>(val.data());
+    const size_t len = val.size();
+    const uint8_t cmd = raw[0];
+
     if (cmd == CMD_CAPTURE) {
       pendingFlash = false;
       pendingFromBtn = false;
@@ -132,6 +190,22 @@ class CmdCallbacks : public NimBLECharacteristicCallbacks {
       pendingCapture = true;
     } else if (cmd == CMD_PING) {
       pendingPing = true;
+    } else if (cmd == CMD_ACK_FRAME) {
+      pendingAck = true;
+    } else if (cmd == CMD_RESEND_CHUNKS && len >= 4) {
+      uint8_t count = raw[1];
+      size_t maxCount = (len - 2) / 2;
+      if (count > maxCount) count = static_cast<uint8_t>(maxCount);
+      portENTER_CRITICAL(&resendMux);
+      resendList.clear();
+      resendList.reserve(count);
+      for (uint8_t i = 0; i < count; i++) {
+        uint16_t idx = static_cast<uint16_t>(raw[2 + i * 2]) |
+                       (static_cast<uint16_t>(raw[3 + i * 2]) << 8);
+        resendList.push_back(idx);
+      }
+      pendingResend = true;
+      portEXIT_CRITICAL(&resendMux);
     }
   }
 };
@@ -161,14 +235,14 @@ static bool initCamera() {
   config.pixel_format = PIXFORMAT_JPEG;
 
   if (psramFound()) {
-    config.frame_size   = FRAMESIZE_XGA;    // 1024x768: crisp text & formulas at ~35-65 KB
-    config.jpeg_quality = 14;               // Good sharpness without bloating BLE time
+    config.frame_size   = FRAMESIZE_XGA;    // 1024x768 sharp text at ~22-38 KB
+    config.jpeg_quality = 18;
     config.fb_count     = 2;
     config.fb_location  = CAMERA_FB_IN_PSRAM;
     config.grab_mode    = CAMERA_GRAB_LATEST;
   } else {
     config.frame_size   = FRAMESIZE_SVGA;
-    config.jpeg_quality = 16;
+    config.jpeg_quality = 18;
     config.fb_count     = 1;
     config.fb_location  = CAMERA_FB_IN_DRAM;
     config.grab_mode    = CAMERA_GRAB_WHEN_EMPTY;
@@ -182,7 +256,6 @@ static bool initCamera() {
 
   sensor_t* s = esp_camera_sensor_get();
   if (s) {
-    // Tune slightly for sharp document/screen text legibility
     s->set_brightness(s, 0);
     s->set_contrast(s, 1);
     s->set_saturation(s, 0);
@@ -211,23 +284,22 @@ static void captureAndSend(bool useFlash, bool fromButton) {
     return;
   }
 
+  releaseActiveFb();
   blinkStatus(30, 1);
 
   if (fromButton) {
     sendMetaJson("{\"e\":\"btn\"}");
-    delay(20);
+    delay(25);
   }
 
   if (useFlash) {
     digitalWrite(FLASH_LED_PIN, HIGH);
-    delay(180);  // Allow auto-exposure to settle with flash
+    delay(180);
   }
 
-  // Flush one stale frame so we capture the exact current view
+  // Flush stale buffered frame so we capture the exact current view
   camera_fb_t* stale = esp_camera_fb_get();
-  if (stale) {
-    esp_camera_fb_return(stale);
-  }
+  if (stale) esp_camera_fb_return(stale);
 
   camera_fb_t* fb = esp_camera_fb_get();
 
@@ -242,68 +314,74 @@ static void captureAndSend(bool useFlash, bool fromButton) {
     return;
   }
 
-  frameSeq++;
-  const size_t totalSize = fb->len;
-  const uint32_t crc = computeCrc32(fb->buf, totalSize);
-
-  // Compute safe payload bytes per BLE notification (MTU - 3 ATT hdr - 2 chunk index hdr)
+  // Refresh actual peer MTU right before streaming
   uint16_t mtu = negotiatedMtu;
+  if (pServer && activeConnId != 0xFFFF) {
+    uint16_t peerMtu = pServer->getPeerMTU(activeConnId);
+    if (peerMtu > mtu) mtu = peerMtu;
+  }
+
   size_t payloadPerChunk = (mtu > 25) ? (mtu - 5) : 18;
   if (payloadPerChunk > MAX_CHUNK_PAYLOAD) payloadPerChunk = MAX_CHUNK_PAYLOAD;
-  const uint16_t totalChunks = (totalSize + payloadPerChunk - 1) / payloadPerChunk;
+
+  frameSeq++;
+  activeFb          = fb;
+  activeFrameId     = frameSeq;
+  activeChunkSize   = payloadPerChunk;
+  activeTotalChunks = (fb->len + payloadPerChunk - 1) / payloadPerChunk;
+  activeFrameCrc    = computeCrc32(fb->buf, fb->len);
+  activeFbStamp     = millis();
 
   Serial.printf("[CAP] #%u %ux%u %u bytes, chunks=%u, chunkPayload=%u (MTU=%u)\n",
-                frameSeq, fb->width, fb->height, (unsigned)totalSize,
-                totalChunks, (unsigned)payloadPerChunk, mtu);
+                activeFrameId, fb->width, fb->height, (unsigned)fb->len,
+                activeTotalChunks, (unsigned)activeChunkSize, mtu);
 
   // Send START metadata
-  String startMsg = "{\"e\":\"start\",\"id\":" + String(frameSeq) +
-                    ",\"size\":" + String(totalSize) +
-                    ",\"chunks\":" + String(totalChunks) +
-                    ",\"chunkSize\":" + String(payloadPerChunk) +
+  String startMsg = "{\"e\":\"start\",\"id\":" + String(activeFrameId) +
+                    ",\"size\":" + String(fb->len) +
+                    ",\"chunks\":" + String(activeTotalChunks) +
+                    ",\"chunkSize\":" + String(activeChunkSize) +
                     ",\"w\":" + String(fb->width) +
                     ",\"h\":" + String(fb->height) + "}";
   sendMetaJson(startMsg);
-  delay(25);
+  delay(40);
 
-  // Stream binary chunks: [uint16_t chunkIndex LE][jpeg bytes...]
-  uint8_t packet[2 + MAX_CHUNK_PAYLOAD];
   const uint32_t t0 = millis();
-  bool aborted = false;
+  const uint16_t paceMs = (activeChunkSize >= 100) ? 22 : 14;
 
-  for (uint16_t idx = 0; idx < totalChunks; idx++) {
-    if (!bleConnected) {
-      aborted = true;
-      break;
+  for (uint16_t idx = 0; idx < activeTotalChunks; idx++) {
+    if (!bleConnected || pendingCapture) {
+      releaseActiveFb();
+      return;
     }
-
-    const size_t offset = (size_t)idx * payloadPerChunk;
-    const size_t chunkLen = std::min(payloadPerChunk, totalSize - offset);
-
-    packet[0] = static_cast<uint8_t>(idx & 0xFF);
-    packet[1] = static_cast<uint8_t>((idx >> 8) & 0xFF);
-    memcpy(packet + 2, fb->buf + offset, chunkLen);
-
-    pDataChar->setValue(packet, 2 + chunkLen);
-    pDataChar->notify(true);
-
-    // Gentle pacing prevents NimBLE mbuf exhaustion and Android GATT buffer drops
-    delay(payloadPerChunk >= 200 ? 12 : 8);
+    sendSingleChunk(idx, paceMs);
   }
 
-  esp_camera_fb_return(fb);
-
-  if (!aborted && bleConnected) {
-    delay(20);
-    String endMsg = "{\"e\":\"end\",\"id\":" + String(frameSeq) +
-                    ",\"size\":" + String(totalSize) +
-                    ",\"crc\":" + String(crc) +
-                    ",\"ms\":" + String(millis() - t0) + "}";
-    sendMetaJson(endMsg);
-    Serial.printf("[CAP] Sent #%u in %lu ms (crc=%08lx)\n",
-                  frameSeq, (unsigned long)(millis() - t0), (unsigned long)crc);
-    blinkStatus(25, 1);
+  if (bleConnected && activeFb) {
+    activeFbStamp = millis();
+    sendEndMeta(millis() - t0);
+    Serial.printf("[CAP] Pass 1 #%u sent in %lu ms (crc=%08lx)\n",
+                  activeFrameId, (unsigned long)(millis() - t0), (unsigned long)activeFrameCrc);
   }
+}
+
+static void handleResendRequest() {
+  std::vector<uint16_t> batch;
+  portENTER_CRITICAL(&resendMux);
+  batch.swap(resendList);
+  pendingResend = false;
+  portEXIT_CRITICAL(&resendMux);
+
+  if (!bleConnected || !activeFb || batch.empty()) return;
+
+  Serial.printf("[BLE] Resending %u missing chunks for #%u\n", (unsigned)batch.size(), activeFrameId);
+  const uint32_t t0 = millis();
+  for (uint16_t idx : batch) {
+    if (!bleConnected || pendingCapture) return;
+    sendSingleChunk(idx, 32);  // Extra-safe pacing on retransmit
+  }
+  activeFbStamp = millis();
+  sendEndMeta(millis() - t0);
 }
 
 // ======================== BLE Init ========================
@@ -339,8 +417,8 @@ static void initBle() {
   NimBLEAdvertising* pAdv = NimBLEDevice::getAdvertising();
   pAdv->addServiceUUID(SERVICE_UUID);
   pAdv->setScanResponse(true);
-  pAdv->setMinPreferred(0x06);  // 7.5ms preferred for fast BLE negotiation
-  pAdv->setMaxPreferred(0x12);  // 22.5ms
+  pAdv->setMinPreferred(0x06);
+  pAdv->setMaxPreferred(0x12);
   pAdv->start();
 
   Serial.println("[BLE] Advertising as '" BLE_DEVICE_NAME "'");
@@ -348,18 +426,17 @@ static void initBle() {
 
 // ======================== Arduino Entry Points ========================
 void setup() {
-  // Prevent brownout resets during simultaneous camera + BLE peak current spikes
   WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
 
   Serial.begin(115200);
   delay(200);
-  Serial.println("\n=== ESP32-CAM Lens (BLE) ===");
+  Serial.println("\n=== ESP32-CAM Lens (BLE v2 lossless) ===");
 
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   pinMode(FLASH_LED_PIN, OUTPUT);
   digitalWrite(FLASH_LED_PIN, LOW);
   pinMode(STATUS_LED_PIN, OUTPUT);
-  digitalWrite(STATUS_LED_PIN, HIGH);  // OFF (active LOW)
+  digitalWrite(STATUS_LED_PIN, HIGH);
 
   cameraReady = initCamera();
   initBle();
@@ -370,7 +447,7 @@ void setup() {
 void loop() {
   const uint32_t now = millis();
 
-  // Read and debounce physical button on GPIO 13 (active LOW)
+  // Physical button on GPIO 13 (active LOW)
   int reading = digitalRead(BUTTON_PIN);
   if (reading != lastBtnReading) {
     lastDebounceTime = now;
@@ -385,6 +462,21 @@ void loop() {
       pendingFromBtn = true;
       pendingCapture = true;
     }
+  }
+
+  if (pendingAck) {
+    pendingAck = false;
+    releaseActiveFb();
+    blinkStatus(25, 1);
+  }
+
+  if (pendingResend) {
+    handleResendRequest();
+  }
+
+  if (activeFb && (now - activeFbStamp) > FB_HOLD_TIMEOUT) {
+    Serial.println("[CAP] Held frame timed out, releasing PSRAM");
+    releaseActiveFb();
   }
 
   if (pendingPing) {
@@ -403,5 +495,5 @@ void loop() {
     captureAndSend(useFlash, fromBtn);
   }
 
-  delay(10);
+  delay(8);
 }
